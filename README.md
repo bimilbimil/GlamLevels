@@ -71,13 +71,22 @@ Once identified, Glam Levels tracks the design reliably by its equipment fingerp
 Open the window with `/glamlevel`. Each saved design shows:
 - **Fix** — restore priorities for that design
 - **Update** — refresh the snapshot with current priorities
-- **Identify...** — dropdown (shown for date-named snapshots only) to pick the correct Glamourer design name
+- **Identify...** — dropdown (shown for unidentified snapshots) to pick the correct Glamourer design name
+- **W** — checkbox controlling whether weapon slots (MainHand/OffHand) are included in the fingerprint for this design. Toggling it clears the fingerprint — apply the design once to recompute.
+- **~** — resets this design's fingerprint (hold Ctrl+Shift to enable). Apply the design again to re-identify it.
 - **X** — delete the snapshot
 
-Snapshots shown in red have a design that no longer exists in Glamourer and can safely be deleted.
+**Snapshot colors:**
+- **Yellow** — fingerprint is missing. Apply the design in Glamourer, then use Identify... to link it.
+- **Red** — the Glamourer design no longer exists. Safe to delete with X.
+
+**Reset All Fingerprints** button at the bottom of the window clears fingerprints for every design at once (hold Ctrl+Shift to enable). Useful after a major Glamourer update or machine migration.
+
+The **Ignore weapons in fingerprint (default for new designs)** checkbox controls whether newly saved designs include weapon slots in their fingerprint. Use the per-design W checkbox to override individual designs.
 
 ## Edge cases
 
 - **New mods installed after a snapshot was taken** are automatically pushed to priority -999 on restore, so they can't conflict with the original design.
 - **Mods that existed at snapshot time with priority 0** are reset back to 0 on restore, even if another design moved them higher.
 - **Old or migrated designs** cannot be auto-named — apply them and use Identify... to name them once.
+- **Switching jobs between sessions** changes your weapon, which would normally break fingerprint matching. By default, weapon slots are excluded from fingerprints so this doesn't matter. If your design specifically controls which weapon mod is active, check the W checkbox for that design so the weapon is included in its fingerprint.
