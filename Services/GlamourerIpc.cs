@@ -177,12 +177,20 @@ namespace GlamLevels.Services
             return Guid.Empty;
         }
 
-        // MD5 of sorted "Slot:ItemId" pairs — stable identifier for a given equipment loadout.
+        // MD5 of sorted "Slot:ItemId" pairs — only includes real item IDs.
+        // Sentinel values (ItemId >= 1,000,000,000 or == 0) represent empty/default slots
+        // and vary between Glamourer sessions/versions, so they're excluded to keep
+        // the hash stable across logins.
         private static string ComputeStateHash(JObject equipment)
         {
             var sorted = new SortedDictionary<string, long>(StringComparer.Ordinal);
             foreach (var prop in equipment.Properties())
-                sorted[prop.Name] = (prop.Value as JObject)?["ItemId"]?.Value<long>() ?? 0;
+            {
+                var itemId = (prop.Value as JObject)?["ItemId"]?.Value<long>() ?? 0;
+                if (itemId > 0 && itemId < 1_000_000_000L)
+                    sorted[prop.Name] = itemId;
+            }
+            if (sorted.Count == 0) return null;
             var raw = string.Join(";", System.Linq.Enumerable.Select(sorted, kv => $"{kv.Key}:{kv.Value}"));
             var bytes = System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(raw));
             return Convert.ToHexString(bytes);

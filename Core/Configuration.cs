@@ -31,7 +31,7 @@ namespace GlamLevels.Core
     [Serializable]
     public class Configuration : IPluginConfiguration
     {
-        public int Version { get; set; } = 2;
+        public int Version { get; set; } = 3;
 
         // Global append-only list of mod directories. Snapshots reference mods by index.
         // Never reorder or remove entries — indices must stay stable.
@@ -55,6 +55,16 @@ namespace GlamLevels.Core
                 Snapshots.Clear();
                 ModIndex.Clear();
                 Version = 2;
+            }
+
+            if (Version < 3)
+            {
+                // StateHash was computed including sentinel ItemId values (~4 billion) that
+                // Glamourer normalizes differently between sessions. Clear all hashes so they
+                // get recomputed with the new sentinel-filtering algorithm on next apply.
+                foreach (var snap in Snapshots.Values)
+                    snap.StateHash = null;
+                Version = 3;
             }
 
             _modLookup = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
