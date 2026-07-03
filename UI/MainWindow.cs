@@ -25,6 +25,7 @@ namespace GlamLevels.UI
         private (string OldName, Guid DesignGuid, string NewName)? _pendingIdentify;
         private string _pendingResetFingerprint;
         private bool _pendingResetAll;
+        private (string Name, bool IncludeWeapons)? _pendingWeaponToggle;
 
         public MainWindow(Configuration config, SnapshotService snapshots, PenumbraIpc penumbra, GlamourerIpc glamourer)
             : base("Glam Levels")
@@ -91,10 +92,9 @@ namespace GlamLevels.UI
                 Guid snapGuid = Guid.Empty;
                 var hasGuid = !string.IsNullOrEmpty(snapshot.DesignGuid) && Guid.TryParse(snapshot.DesignGuid, out snapGuid);
                 var isOrphan = hasGuid && _validDesigns.Count > 0 && !_validDesigns.ContainsKey(snapGuid);
-                // Show identify dropdown for date-named entries OR for named entries that lost
-                // their fingerprint (StateHash==null && no DesignGuid) after a plugin migration.
-                var needsFingerprint = !hasGuid && string.IsNullOrEmpty(snapshot.StateHash);
-                var needsIdentify = !hasGuid && (!string.IsNullOrEmpty(snapshot.StateHash) || needsFingerprint);
+                // Yellow when StateHash is absent — happens after a migration or weapon-mode change.
+                var needsFingerprint = string.IsNullOrEmpty(snapshot.StateHash);
+                var needsIdentify = !hasGuid;
 
                 if (isOrphan)
                     ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1f, 0.45f, 0.45f, 1f));
@@ -125,8 +125,9 @@ namespace GlamLevels.UI
                     if (collId == Guid.Empty)
                         collId = _penumbra.ResolveCollectionGuid(snapshot.Collection);
 
-                    var (curGuid, _, curHash) = _glamourer.GetCurrentDesignInfo();
-                    _snapshots.Save(name, collId, snapshot.Collection, curGuid, curHash);
+                    var (curGuid, _, curHashNoW, curHashW) = _glamourer.GetCurrentDesignInfo();
+                    var curHash = snapshot.IncludeWeaponsInHash ? curHashW : curHashNoW;
+                    _snapshots.Save(name, collId, snapshot.Collection, curGuid, curHash, snapshot.IncludeWeaponsInHash);
                 }
                 ImGui.SameLine();
 
@@ -146,6 +147,16 @@ namespace GlamLevels.UI
                         ImGui.SetTooltip("Pick the Glamourer design this snapshot belongs to.");
                     ImGui.SameLine();
                 }
+
+                // Per-row weapon toggle: checking/unchecking clears the hash so it recomputes on next apply
+                var includeW = snapshot.IncludeWeaponsInHash;
+                if (ImGui.Checkbox($"W##{name}", ref includeW))
+                    _pendingWeaponToggle = (name, includeW);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(snapshot.IncludeWeaponsInHash
+                        ? "Weapons included in fingerprint.\nUncheck to exclude — apply the design again to recompute."
+                        : "Weapons excluded from fingerprint.\nCheck to include — apply the design again to recompute.");
+                ImGui.SameLine();
 
                 // Per-row reset: grayed out unless Ctrl+Shift held
                 ImGui.BeginDisabled(!ctrlShift);
@@ -183,6 +194,18 @@ namespace GlamLevels.UI
                 _pendingResetAll = false;
             }
 
+            if (_pendingWeaponToggle.HasValue)
+            {
+                var (toggleName, includeWeapons) = _pendingWeaponToggle.Value;
+                if (_config.Snapshots.TryGetValue(toggleName, out var toggleSnap))
+                {
+                    toggleSnap.IncludeWeaponsInHash = includeWeapons;
+                    toggleSnap.StateHash = null; // must recompute with the new mode
+                    _config.Save();
+                }
+                _pendingWeaponToggle = null;
+            }
+
             ImGui.Spacing();
             ImGui.Separator();
             ImGui.Spacing();
@@ -196,6 +219,19 @@ namespace GlamLevels.UI
                 ImGui.SetTooltip(ctrlShift
                     ? $"Click to clear fingerprints for all {all.Count} designs.\nEach design will turn yellow and need to be re-applied and re-identified."
                     : "Hold Ctrl+Shift + click to reset all design fingerprints at once.");
+
+            ImGui.SameLine();
+            ImGui.Spacing();
+            ImGui.SameLine();
+
+            var ignoreWeapons = _config.IgnoreWeaponSlotsInHash;
+            if (ImGui.Checkbox("Ignore weapons in fingerprint (default for new designs)##weaponhash", ref ignoreWeapons))
+            {
+                _config.IgnoreWeaponSlotsInHash = ignoreWeapons;
+                _config.Save();
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Default weapon mode for newly saved designs.\nUse the W checkbox per design to override individually.");
         }
 
         public void Dispose() { }

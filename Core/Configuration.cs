@@ -20,6 +20,9 @@ namespace GlamLevels.Core
         public string DesignGuid { get; set; } = null;
         // MD5 hash of equipment ItemIds at save time — used for identification when disk matching fails
         public string StateHash { get; set; } = null;
+        // Whether MainHand/OffHand were included when StateHash was computed.
+        // Defaults to false (weapons excluded) — only set to true for designs where the weapon matters.
+        public bool IncludeWeaponsInHash { get; set; } = false;
         // Non-zero priority mods only — all others were 0 at save time
         public List<ModPriorityEntry> Priorities { get; set; } = new();
         // Indices (into ModIndex) of every mod that existed when this snapshot was taken.
@@ -31,7 +34,12 @@ namespace GlamLevels.Core
     [Serializable]
     public class Configuration : IPluginConfiguration
     {
-        public int Version { get; set; } = 3;
+        public int Version { get; set; } = 4;
+
+        // When true, MainHand and OffHand slots are excluded from the equipment hash.
+        // Most designs don't set weapon slots, so including them causes hash drift when
+        // the player switches jobs between sessions.
+        public bool IgnoreWeaponSlotsInHash { get; set; } = true;
 
         // Global append-only list of mod directories. Snapshots reference mods by index.
         // Never reorder or remove entries — indices must stay stable.
@@ -65,6 +73,16 @@ namespace GlamLevels.Core
                 foreach (var snap in Snapshots.Values)
                     snap.StateHash = null;
                 Version = 3;
+            }
+
+            if (Version < 4)
+            {
+                // StateHash previously included MainHand/OffHand slots, which change when the
+                // player switches jobs. Clear all hashes so they get recomputed without weapon
+                // slots on next apply (IgnoreWeaponSlotsInHash now defaults to true).
+                foreach (var snap in Snapshots.Values)
+                    snap.StateHash = null;
+                Version = 4;
             }
 
             _modLookup = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);

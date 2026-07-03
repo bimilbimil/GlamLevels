@@ -26,11 +26,17 @@ namespace GlamLevels.Services
 
         public const string LatestKey = "[latest]";
 
-        public string FindKeyByStateHash(string hash)
+        // Each snapshot stores which hash variant it uses (weapons excluded vs included).
+        // We compute both variants at match time and check each snapshot against the right one.
+        public string FindKeyByStateHash(string hashNoWeapons, string hashWithWeapons)
         {
-            if (string.IsNullOrEmpty(hash)) return null;
+            if (string.IsNullOrEmpty(hashNoWeapons) && string.IsNullOrEmpty(hashWithWeapons)) return null;
             foreach (var (key, snap) in _config.Snapshots)
-                if (snap.StateHash == hash) return key;
+            {
+                if (string.IsNullOrEmpty(snap.StateHash)) continue;
+                var relevant = snap.IncludeWeaponsInHash ? hashWithWeapons : hashNoWeapons;
+                if (!string.IsNullOrEmpty(relevant) && snap.StateHash == relevant) return key;
+            }
             return null;
         }
 
@@ -41,7 +47,7 @@ namespace GlamLevels.Services
             return _config.Snapshots.ContainsKey(name) ? name : null;
         }
 
-        public bool Save(string name, Guid collectionId, string collectionName, Guid designGuid = default, string stateHash = null, bool silent = false)
+        public bool Save(string name, Guid collectionId, string collectionName, Guid designGuid = default, string stateHash = null, bool includeWeaponsInHash = false, bool silent = false)
         {
             var mods = _penumbra.GetMods();
             if (mods.Count == 0)
@@ -69,6 +75,7 @@ namespace GlamLevels.Services
                 CollectionGuid = collectionId == Guid.Empty ? null : collectionId.ToString(),
                 DesignGuid = designGuid == Guid.Empty ? null : designGuid.ToString(),
                 StateHash = stateHash,
+                IncludeWeaponsInHash = includeWeaponsInHash,
                 Priorities = entries,
                 KnownMods = knownMods,
                 CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
@@ -89,15 +96,18 @@ namespace GlamLevels.Services
             return null;
         }
 
-        public bool Update(Guid designGuid, string stateHash, Guid collectionId, string collectionName)
+        public bool Update(Guid designGuid, string stateHashNoWeapons, string stateHashWithWeapons, Guid collectionId, string collectionName)
         {
-            var key = FindKeyByDesignGuid(designGuid) ?? FindKeyByStateHash(stateHash);
+            var key = FindKeyByDesignGuid(designGuid) ?? FindKeyByStateHash(stateHashNoWeapons, stateHashWithWeapons);
             if (key == null)
             {
                 _chat.Print("[GlamLevels] No saved snapshot for the current design. Apply the design first to auto-save it.");
                 return false;
             }
-            return Save(key, collectionId, collectionName, designGuid, stateHash, silent: false);
+            // Preserve the per-snapshot weapon flag; use the matching hash variant.
+            var includeWeapons = _config.Snapshots.TryGetValue(key, out var existing) && existing.IncludeWeaponsInHash;
+            var hashToSave = includeWeapons ? stateHashWithWeapons : stateHashNoWeapons;
+            return Save(key, collectionId, collectionName, designGuid, hashToSave, includeWeapons, silent: false);
         }
 
         public bool Restore(string name)

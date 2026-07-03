@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using GlamLevels.Core;
 using Newtonsoft.Json.Linq;
 
 namespace GlamLevels.Services
@@ -108,10 +109,10 @@ namespace GlamLevels.Services
             catch { return false; }
         }
 
-        // Returns the GUID, display name, and state hash for the current design.
-        // StateHash is always populated when GetState succeeds — it is the primary fallback identifier
-        // when disk-based GUID matching fails (e.g. designs with no Apply=true equipment slots).
-        public (Guid DesignGuid, string DesignName, string StateHash) GetCurrentDesignInfo()
+        // Returns the GUID, display name, and both hash variants for the current state.
+        // StateHash = weapons excluded; StateHashWeapons = weapons included.
+        // Callers use whichever variant matches the per-snapshot IncludeWeaponsInHash flag.
+        public (Guid DesignGuid, string DesignName, string StateHash, string StateHashWeapons) GetCurrentDesignInfo()
         {
             try
             {
@@ -128,7 +129,13 @@ namespace GlamLevels.Services
                 var stateEquipment = state["Equipment"] as JObject;
                 if (stateEquipment == null) return default;
 
-                var hash = ComputeStateHash(stateEquipment);
+                var (hash, rawInput) = ComputeStateHashFull(stateEquipment, ignoreWeapons: true);
+                var (hashW, rawInputW) = ComputeStateHashFull(stateEquipment, ignoreWeapons: false);
+                if (DebugMode)
+                {
+                    _chat.Print($"[GlamLevels] Hash no-weapons ({rawInput?.Split(';').Length ?? 0} slots): {rawInput ?? "(null)"}");
+                    _chat.Print($"[GlamLevels] Hash with-weapons ({rawInputW?.Split(';').Length ?? 0} slots): {rawInputW ?? "(null)"}");
+                }
 
                 // 1. Ask Glamourer directly which design is applied (works on newer versions)
                 var ipcGuid = TryGetAppliedDesignGuid();
@@ -136,18 +143,22 @@ namespace GlamLevels.Services
                 {
                     var ipcName = LookupDesignName(ipcGuid);
                     if (!string.IsNullOrEmpty(ipcName))
-                        return (ipcGuid, ipcName, hash);
+                        return (ipcGuid, ipcName, hash, hashW);
                 }
 
                 // 2. Match via GetDesignJObject IPC — uses same serialization as GetState,
                 //    so ItemIds are consistent. More reliable than reading disk files.
                 var (ipcMatchGuid, ipcMatchName) = MatchDesignViaIpc(stateEquipment);
+                if (DebugMode)
+                    _chat.Print($"[GlamLevels] IPC match: {(ipcMatchGuid != Guid.Empty ? $"\"{ipcMatchName}\" ({ipcMatchGuid})" : "none")}");
                 if (ipcMatchGuid != Guid.Empty)
-                    return (ipcMatchGuid, ipcMatchName, hash);
+                    return (ipcMatchGuid, ipcMatchName, hash, hashW);
 
                 // 3. Last resort: disk-based matching (older Glamourer, no GetDesignJObject)
                 var (diskGuid, diskName) = MatchDesignFromDisk(stateEquipment);
-                return (diskGuid, diskName, hash);
+                if (DebugMode)
+                    _chat.Print($"[GlamLevels] Disk match: {(diskGuid != Guid.Empty ? $"\"{diskName}\" ({diskGuid})" : "none")}");
+                return (diskGuid, diskName, hash, hashW);
             }
             catch (Exception ex)
             {
@@ -177,23 +188,29 @@ namespace GlamLevels.Services
             return Guid.Empty;
         }
 
-        // MD5 of sorted "Slot:ItemId" pairs — only includes real item IDs.
-        // Sentinel values (ItemId >= 1,000,000,000 or == 0) represent empty/default slots
-        // and vary between Glamourer sessions/versions, so they're excluded to keep
-        // the hash stable across logins.
-        private static string ComputeStateHash(JObject equipment)
+        // Returns both the hash and the raw pre-MD5 string for diagnostics.
+        // Sentinel values (ItemId >= 1,000,000,000 or == 0) are excluded — they represent
+        // empty/default slots and vary between Glamourer sessions.
+        // Weapon slots (MainHand/OffHand) are excluded when ignoreWeapons is true, since
+        // switching jobs between sessions changes the weapon but not the design.
+        private static (string Hash, string RawInput) ComputeStateHashFull(JObject equipment, bool ignoreWeapons)
         {
             var sorted = new SortedDictionary<string, long>(StringComparer.Ordinal);
             foreach (var prop in equipment.Properties())
             {
+                if (ignoreWeapons)
+                {
+                    var n = prop.Name.Replace(" ", "").ToLowerInvariant();
+                    if (n == "mainhand" || n == "offhand") continue;
+                }
                 var itemId = (prop.Value as JObject)?["ItemId"]?.Value<long>() ?? 0;
                 if (itemId > 0 && itemId < 1_000_000_000L)
                     sorted[prop.Name] = itemId;
             }
-            if (sorted.Count == 0) return null;
+            if (sorted.Count == 0) return (null, null);
             var raw = string.Join(";", System.Linq.Enumerable.Select(sorted, kv => $"{kv.Key}:{kv.Value}"));
             var bytes = System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(raw));
-            return Convert.ToHexString(bytes);
+            return (Convert.ToHexString(bytes), raw);
         }
 
         // Matches via GetDesignJObject IPC — both sides use Glamourer's current serialization,
@@ -254,12 +271,15 @@ namespace GlamLevels.Services
                 if (bestScore > 0)
                 {
                     _log.Debug("[GlamLevels] IPC-matched design '{Name}' ({Guid}) score={Score}", bestName, bestGuid, bestScore);
+                    if (DebugMode) _chat.Print($"[GlamLevels] IPC-matched \"{bestName}\" score={bestScore}");
                     return (bestGuid, bestName);
                 }
+                if (DebugMode) _chat.Print($"[GlamLevels] IPC match: no design matched (checked {designs.Count})");
             }
             catch (Exception ex)
             {
                 _log.Debug(ex, "[GlamLevels] MatchDesignViaIpc failed");
+                if (DebugMode) _chat.Print($"[GlamLevels] IPC match threw: {ex.Message}");
             }
             return default;
         }
@@ -336,11 +356,55 @@ namespace GlamLevels.Services
             if (bestScore > 0)
             {
                 _log.Debug("[GlamLevels] Matched design '{Name}' ({Guid}) score={Score}", bestName, bestGuid, bestScore);
+                if (DebugMode) _chat.Print($"[GlamLevels] Disk-matched \"{bestName}\" score={bestScore}");
                 return (bestGuid, bestName);
             }
 
             _log.Warning("[GlamLevels] No design matched current equipment state");
+            if (DebugMode) _chat.Print($"[GlamLevels] Disk match: no design matched (checked {Directory.GetFiles(designsDir, "*.json").Length} files)");
             return default;
+        }
+
+        // Prints full hash diagnostics to chat for /glamlevel hashcheck.
+        // Shows the raw slot list being hashed, the full MD5, and compares against every stored snapshot.
+        public void PrintHashDetails(IReadOnlyDictionary<string, DesignSnapshot> snapshots)
+        {
+            try
+            {
+                var (ec, state) = _pi.GetIpcSubscriber<int, uint, (int, JObject)>("Glamourer.GetState").InvokeFunc(0, 0u);
+                var stateEquipment = state?["Equipment"] as JObject;
+                if (stateEquipment == null)
+                {
+                    _chat.Print($"[GlamLevels] hashcheck: GetState ec={ec}, no Equipment block");
+                    return;
+                }
+
+                var (hash, rawInput) = ComputeStateHashFull(stateEquipment, ignoreWeapons: true);
+                var (hashW, rawInputW) = ComputeStateHashFull(stateEquipment, ignoreWeapons: false);
+                _chat.Print($"[GlamLevels] hashcheck — no-weapons ({rawInput?.Split(';').Length ?? 0} slots):");
+                _chat.Print($"  {rawInput ?? "(none)"} → {hash ?? "(null)"}");
+                _chat.Print($"  with-weapons ({rawInputW?.Split(';').Length ?? 0} slots):");
+                _chat.Print($"  {rawInputW ?? "(none)"} → {hashW ?? "(null)"}");
+
+                _chat.Print($"[GlamLevels] Stored snapshots ({snapshots.Count}):");
+                foreach (var (name, snap) in snapshots)
+                {
+                    var stored = snap.StateHash ?? "(null)";
+                    var relevantHash = snap.IncludeWeaponsInHash ? hashW : hash;
+                    var match = relevantHash != null && snap.StateHash == relevantHash ? " ← MATCH" : "";
+                    var mode = snap.IncludeWeaponsInHash ? "+W" : "-W";
+                    _chat.Print($"  \"{name}\" [{mode}]: {stored}{match}");
+                }
+
+                var (ipcGuid, ipcName) = MatchDesignViaIpc(stateEquipment);
+                _chat.Print($"[GlamLevels] IPC match: {(ipcGuid != Guid.Empty ? $"\"{ipcName}\" ({ipcGuid})" : "none")}");
+                var (diskGuid, diskName) = MatchDesignFromDisk(stateEquipment);
+                _chat.Print($"[GlamLevels] Disk match: {(diskGuid != Guid.Empty ? $"\"{diskName}\" ({diskGuid})" : "none")}");
+            }
+            catch (Exception ex)
+            {
+                _chat.Print($"[GlamLevels] hashcheck threw: {ex.Message}");
+            }
         }
 
         public void PrintMatchDiagnostics()
