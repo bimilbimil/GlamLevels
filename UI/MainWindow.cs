@@ -87,17 +87,23 @@ namespace GlamLevels.UI
                 Guid snapGuid = Guid.Empty;
                 var hasGuid = !string.IsNullOrEmpty(snapshot.DesignGuid) && Guid.TryParse(snapshot.DesignGuid, out snapGuid);
                 var isOrphan = hasGuid && _validDesigns.Count > 0 && !_validDesigns.ContainsKey(snapGuid);
-                // Show identify dropdown when the design couldn't be auto-named (no GUID matched)
-                var needsIdentify = !hasGuid && !string.IsNullOrEmpty(snapshot.StateHash);
+                // Show identify dropdown for date-named entries OR for named entries that lost
+                // their fingerprint (StateHash==null && no DesignGuid) after a plugin migration.
+                var needsFingerprint = !hasGuid && string.IsNullOrEmpty(snapshot.StateHash);
+                var needsIdentify = !hasGuid && (!string.IsNullOrEmpty(snapshot.StateHash) || needsFingerprint);
 
                 if (isOrphan)
                     ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1f, 0.45f, 0.45f, 1f));
+                else if (needsFingerprint)
+                    ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1f, 0.85f, 0.2f, 1f));
                 ImGui.TextUnformatted(name);
-                if (isOrphan)
+                if (isOrphan || needsFingerprint)
                     ImGui.PopStyleColor();
 
                 if (isOrphan && ImGui.IsItemHovered())
                     ImGui.SetTooltip("This design no longer exists in Glamourer. Click X to remove it.");
+                if (needsFingerprint && ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Apply this design in Glamourer, then use Identify... to refresh its fingerprint.");
 
                 ImGui.SameLine(200);
                 ImGui.TextUnformatted(captured.ToString("MM/dd HH:mm"));
