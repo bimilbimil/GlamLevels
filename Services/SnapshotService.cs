@@ -206,5 +206,27 @@ namespace GlamLevels.Services
             _config.Save();
             return true;
         }
+
+        // Clears the fingerprint (StateHash + DesignGuid) for a single snapshot so it
+        // shows as unidentified (yellow) and can be re-identified after the next apply.
+        public void ClearFingerprint(string name)
+        {
+            if (!_config.Snapshots.TryGetValue(name, out var snap)) return;
+            snap.StateHash = null;
+            snap.DesignGuid = null;
+            _config.Save();
+        }
+
+        // Clears fingerprints for every snapshot — use after a Glamourer migration or when
+        // all stored hashes are known to be stale.
+        public void ClearAllFingerprints()
+        {
+            foreach (var snap in _config.Snapshots.Values)
+            {
+                snap.StateHash = null;
+                snap.DesignGuid = null;
+            }
+            _config.Save();
+        }
     }
 }

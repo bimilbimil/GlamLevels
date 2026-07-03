@@ -21,8 +21,10 @@ namespace GlamLevels.UI
         private Dictionary<Guid, string> _validDesigns = new();
         private DateTimeOffset _validDesignsRefreshedAt = DateTimeOffset.MinValue;
 
-        // Pending identify from the dropdown (deferred so we don't modify collection mid-loop)
+        // Pending deferred operations (so we don't modify the collection mid-loop)
         private (string OldName, Guid DesignGuid, string NewName)? _pendingIdentify;
+        private string _pendingResetFingerprint;
+        private bool _pendingResetAll;
 
         public MainWindow(Configuration config, SnapshotService snapshots, PenumbraIpc penumbra, GlamourerIpc glamourer)
             : base("Glam Levels")
@@ -33,8 +35,8 @@ namespace GlamLevels.UI
             _glamourer = glamourer;
             SizeConstraints = new WindowSizeConstraints
             {
-                MinimumSize = new Vector2(520, 260),
-                MaximumSize = new Vector2(900, 600),
+                MinimumSize = new Vector2(560, 260),
+                MaximumSize = new Vector2(960, 600),
             };
         }
 
@@ -77,6 +79,8 @@ namespace GlamLevels.UI
                 ImGui.TextUnformatted("Apply a Glamourer design to automatically save its priorities.");
                 return;
             }
+
+            var ctrlShift = ImGui.GetIO().KeyCtrl && ImGui.GetIO().KeyShift;
 
             string toDelete = null;
             foreach (var (name, snapshot) in all)
@@ -143,6 +147,17 @@ namespace GlamLevels.UI
                     ImGui.SameLine();
                 }
 
+                // Per-row reset: grayed out unless Ctrl+Shift held
+                ImGui.BeginDisabled(!ctrlShift);
+                if (ImGui.Button($"~##{name}"))
+                    _pendingResetFingerprint = name;
+                ImGui.EndDisabled();
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                    ImGui.SetTooltip(ctrlShift
+                        ? "Click to clear this design's fingerprint.\nApply it again then use Identify... to re-link it."
+                        : "Hold Ctrl+Shift + click to reset this design's fingerprint.");
+                ImGui.SameLine();
+
                 if (ImGui.Button($"X##{name}"))
                     toDelete = name;
             }
@@ -155,6 +170,32 @@ namespace GlamLevels.UI
                 _snapshots.Identify(_pendingIdentify.Value.OldName, _pendingIdentify.Value.DesignGuid, _pendingIdentify.Value.NewName);
                 _pendingIdentify = null;
             }
+
+            if (_pendingResetFingerprint != null)
+            {
+                _snapshots.ClearFingerprint(_pendingResetFingerprint);
+                _pendingResetFingerprint = null;
+            }
+
+            if (_pendingResetAll)
+            {
+                _snapshots.ClearAllFingerprints();
+                _pendingResetAll = false;
+            }
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            // Global reset — grayed out unless Ctrl+Shift held
+            ImGui.BeginDisabled(!ctrlShift);
+            if (ImGui.Button("Reset All Fingerprints##all"))
+                _pendingResetAll = true;
+            ImGui.EndDisabled();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(ctrlShift
+                    ? $"Click to clear fingerprints for all {all.Count} designs.\nEach design will turn yellow and need to be re-applied and re-identified."
+                    : "Hold Ctrl+Shift + click to reset all design fingerprints at once.");
         }
 
         public void Dispose() { }
