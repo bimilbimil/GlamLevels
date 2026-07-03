@@ -18,9 +18,9 @@
     "LoadRequiredState": 0,
     "LoadSync": false,
     "CanUnloadAsync": false,
-    "DownloadLinkInstall": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0.24/GlamLevels.zip",
-    "DownloadLinkUpdate": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0.24/GlamLevels.zip",
-    "DownloadLinkTesting": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0.24/GlamLevels.zip",
+    "DownloadLinkInstall": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0/GlamLevels.zip",
+    "DownloadLinkUpdate": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0/GlamLevels.zip",
+    "DownloadLinkTesting": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0/GlamLevels.zip",
     "Tags": [
       "glamourer",
       "penumbra",
