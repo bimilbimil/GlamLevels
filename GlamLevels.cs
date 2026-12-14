@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
@@ -11,7 +12,6 @@ namespace GlamLevels
 {
     public sealed class GlamLevelsPlugin : IDalamudPlugin
     {
-        public string Name => "Glam Levels";
         private const string Command = "/glamlevel";
 
         private readonly IDalamudPluginInterface _pi;
@@ -19,6 +19,7 @@ namespace GlamLevels
         private readonly IChatGui _chat;
         private readonly IPluginLog _log;
         private readonly IFramework _framework;
+        private readonly IObjectTable _objectTable;
 
         public Configuration Configuration { get; }
 
@@ -28,20 +29,25 @@ namespace GlamLevels
         private readonly MainWindow _mainWindow;
         private readonly WindowSystem _windowSystem = new("GlamLevels");
 
-        private bool _pendingSnapshot = false;
+        // Local player's address, refreshed every frame so Glamourer events (which fire for every
+        // actor, including ones driven by sync plugins and GPose tools) can be filtered cheaply.
+        private nint _playerAddress;
+        private volatile bool _pendingSnapshot;
 
         public GlamLevelsPlugin(
             IDalamudPluginInterface pluginInterface,
             ICommandManager commandManager,
             IPluginLog pluginLog,
             IChatGui chatGui,
-            IFramework framework)
+            IFramework framework,
+            IObjectTable objectTable)
         {
             _pi = pluginInterface;
             _commands = commandManager;
             _log = pluginLog;
             _chat = chatGui;
             _framework = framework;
+            _objectTable = objectTable;
 
             Configuration = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
             Configuration.Initialize(pluginInterface);
@@ -51,14 +57,15 @@ namespace GlamLevels
             _snapshots = new SnapshotService(Configuration, _penumbra, pluginLog, chatGui);
 
             _glamourer.OnDesignApplied += OnDesignApplied;
+            _glamourer.OnStateReset += OnStateReset;
             _framework.Update += OnFrameworkUpdate;
 
-            _mainWindow = new MainWindow(Configuration, _snapshots, _penumbra, _glamourer);
+            _mainWindow = new MainWindow(Configuration, _snapshots, _penumbra, _glamourer, chatGui);
             _windowSystem.AddWindow(_mainWindow);
 
             _commands.AddHandler(Command, new CommandInfo(OnCommand)
             {
-                HelpMessage = "Open GlamLevels  |  save <name>  |  fix [name]  |  update  |  list  |  delete <name>"
+                HelpMessage = "Open Glam Levels  |  fix [name]  |  update  |  identify <name>  |  list  |  rename \"<old>\" \"<new>\"  |  save <name>  |  delete <name>"
             });
 
             pluginInterface.UiBuilder.Draw += DrawUi;
@@ -69,6 +76,7 @@ namespace GlamLevels
         public void Dispose()
         {
             _glamourer.OnDesignApplied -= OnDesignApplied;
+            _glamourer.OnStateReset -= OnStateReset;
             _glamourer.Dispose();
             _framework.Update -= OnFrameworkUpdate;
 
@@ -78,79 +86,33 @@ namespace GlamLevels
 
             _commands.RemoveHandler(Command);
             _windowSystem.RemoveAllWindows();
-            _mainWindow.Dispose();
         }
 
         private void DrawUi() => _windowSystem.Draw();
         private void OpenMainUi() => _mainWindow.IsOpen = true;
 
-        private void OnDesignApplied() => _pendingSnapshot = true;
+        private void OnDesignApplied(nint actor)
+        {
+            if (actor != 0 && actor == _playerAddress)
+                _pendingSnapshot = true;
+        }
+
+        private void OnStateReset(nint actor)
+        {
+            if (actor != 0 && actor == _playerAddress)
+                _snapshots.LastAppliedKey = null;
+        }
 
         private void OnFrameworkUpdate(IFramework framework)
         {
+            _playerAddress = _objectTable.GetObjectAddress(0);
+
             if (!_pendingSnapshot) return;
             _pendingSnapshot = false;
 
             try
             {
-                if (_glamourer.DebugMode)
-                    _chat.Print("[GlamLevels] OnFrameworkUpdate: processing pending snapshot...");
-
-                var (designGuid, designName, stateHash, stateHashW) = _glamourer.GetCurrentDesignInfo();
-                var (collectionId, collectionName) = _penumbra.GetPlayerCollectionInfo();
-
-                if (_glamourer.DebugMode)
-                    _chat.Print($"[GlamLevels]   designGuid={designGuid}  name=\"{designName ?? "(null)"}\"  hash={stateHash ?? "null"}  collection={collectionName}");
-
-                // Look up by GUID, then hash (per-snapshot weapon mode), then exact name match
-                var existingKey = (designGuid != Guid.Empty ? _snapshots.FindKeyByDesignGuid(designGuid) : null)
-                               ?? _snapshots.FindKeyByStateHash(stateHash, stateHashW)
-                               ?? (!string.IsNullOrEmpty(designName) ? _snapshots.FindKeyByName(designName) : null);
-
-                if (existingKey != null)
-                {
-                    if (_glamourer.DebugMode)
-                        _chat.Print($"[GlamLevels]   Already tracked as \"{existingKey}\", skipping auto-save.");
-                    _log.Debug("[GlamLevels] Design already tracked as '{Key}', skipping auto-save", existingKey);
-                    return;
-                }
-
-                if (_glamourer.DebugMode)
-                {
-                    _chat.Print($"[GlamLevels]   No match. hash={stateHash ?? "null"}  name=\"{designName ?? "(null)"}\"  guid={designGuid}");
-                    foreach (var (sn, ss) in _snapshots.GetAll())
-                    {
-                        var storedHash = ss.StateHash ?? "(none)";
-                        var storedGuid = ss.DesignGuid ?? "(none)";
-                        var relevantHash = ss.IncludeWeaponsInHash ? stateHashW : stateHash;
-                        var hashMatch = relevantHash != null && ss.StateHash == relevantHash ? " ← hash MATCH" : "";
-                        var mode = ss.IncludeWeaponsInHash ? "+W" : "-W";
-                        _chat.Print($"[GlamLevels]     \"{sn}\" [{mode}] hash={storedHash}{hashMatch}  guid={storedGuid}");
-                    }
-                }
-
-                // Pick the hash variant matching the global default for new snapshots.
-                var newIncludeWeapons = !Configuration.IgnoreWeaponSlotsInHash;
-                var newHash = newIncludeWeapons ? stateHashW : stateHash;
-                if (!string.IsNullOrEmpty(newHash))
-                {
-                    if (!string.IsNullOrEmpty(designName))
-                    {
-                        _snapshots.Save(designName, collectionId, collectionName, designGuid, newHash, newIncludeWeapons, silent: false);
-                    }
-                    else
-                    {
-                        var saveName = $"Design {DateTime.Now:MM/dd HH:mm}";
-                        _snapshots.Save(saveName, collectionId, collectionName, designGuid, newHash, newIncludeWeapons, silent: false);
-                        _chat.Print($"[GlamLevels] Could not auto-detect design name — saved as \"{saveName}\".");
-                        _chat.Print($"[GlamLevels] While this design is still applied: open /glamlevel and use Identify..., or run /glamlevel identify <name>.");
-                    }
-                }
-                else
-                {
-                    _log.Debug("[GlamLevels] Could not read state, saving as [latest]");
-                    _snapshots.Save(SnapshotService.LatestKey, collectionId, collectionName, silent: true);
-                }
+                HandleDesignApplied();
             }
             catch (Exception ex)
             {
@@ -158,148 +120,220 @@ namespace GlamLevels
             }
         }
 
-        private void OnCommand(string command, string args)
+        // Auto-saves priorities the first time a design is applied, and remembers which
+        // snapshot belongs to the applied design.
+        private void HandleDesignApplied()
         {
-            var parts = args.Trim().Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+            var state = _glamourer.GetPlayerState();
+            if (state == null) return;
 
-            if (parts.Length == 0)
+            var stateHash = GlamourerIpc.ComputeStateHash(state);
+            var match = _glamourer.IdentifyDesign(state);
+
+            var existingKey = _snapshots.FindForDesign(match, stateHash);
+            if (existingKey != null)
             {
-                _mainWindow.IsOpen = true;
+                _snapshots.LastAppliedKey = existingKey;
+                if (_glamourer.DebugMode)
+                    _chat.Print($"[GlamLevels] Applied design is tracked as \"{existingKey}\".");
                 return;
             }
 
-            switch (parts[0].ToLowerInvariant())
-            {
-                case "save":
-                    if (parts.Length < 2) { _chat.Print("[GlamLevels] Usage: /glamlevel save <name> [collection]"); return; }
-                    if (parts.Length > 2)
-                    {
-                        var manualName = parts[2];
-                        var manualGuid = _penumbra.ResolveCollectionGuid(manualName);
-                        _snapshots.Save(parts[1], manualGuid, manualName);
-                    }
-                    else
-                    {
-                        var (cid, cname) = _penumbra.GetPlayerCollectionInfo();
-                        _snapshots.Save(parts[1], cid, cname);
-                    }
-                    break;
+            var (collectionId, collectionName) = _penumbra.GetPlayerCollectionInfo();
 
+            if (match.Guid != Guid.Empty)
+            {
+                var name = _snapshots.UniqueName(match.Name);
+                if (_snapshots.Save(name, collectionId, collectionName, match.Guid, stateHash))
+                    _snapshots.LastAppliedKey = name;
+                return;
+            }
+
+            // No saved design matches right after an apply: a customization-only design, a look applied
+            // from the clipboard or by another plugin, etc. There's nothing to identify it as, so don't
+            // create a snapshot nobody can link; /glamlevel save <name> still works for these.
+            if (!match.IsAmbiguous || string.IsNullOrEmpty(stateHash))
+            {
+                _snapshots.LastAppliedKey = null;
+                if (_glamourer.DebugMode)
+                    _chat.Print("[GlamLevels] Applied look doesn't match any saved Glamourer design, not saving.");
+                return;
+            }
+
+            var dateName = _snapshots.UniqueName($"Design {DateTime.Now:MM/dd HH:mm}");
+            if (!_snapshots.Save(dateName, collectionId, collectionName, stateHash: stateHash)) return;
+            _snapshots.LastAppliedKey = dateName;
+
+            _chat.Print($"[GlamLevels] This look matches several designs ({string.Join(", ", match.Candidates.Select(c => $"\"{c}\""))}) — saved as \"{dateName}\".");
+            _chat.Print("[GlamLevels] While it is still applied: open /glamlevel and use Identify..., or run /glamlevel identify <design name>.");
+        }
+
+        // The snapshot for what the player is wearing now, falling back to the last design
+        // applied this session when the current state no longer matches anything.
+        private string FindCurrentSnapshot(bool announceFallback)
+        {
+            var state = _glamourer.GetPlayerState();
+            if (state != null)
+            {
+                var key = _snapshots.FindForDesign(_glamourer.IdentifyDesign(state), GlamourerIpc.ComputeStateHash(state));
+                if (key != null) return key;
+            }
+
+            if (_snapshots.LastAppliedKey != null && _snapshots.GetAll().ContainsKey(_snapshots.LastAppliedKey))
+            {
+                if (announceFallback)
+                    _chat.Print($"[GlamLevels] Using the design you applied last: \"{_snapshots.LastAppliedKey}\".");
+                return _snapshots.LastAppliedKey;
+            }
+            return null;
+        }
+
+        private void OnCommand(string command, string args)
+        {
+            args = args.Trim();
+            if (args.Length == 0)
+            {
+                _mainWindow.Toggle();
+                return;
+            }
+
+            var space = args.IndexOf(' ');
+            var sub = (space < 0 ? args : args[..space]).ToLowerInvariant();
+            // Everything after the subcommand, so names with spaces work; surrounding quotes are optional
+            var rest = space < 0 ? "" : args[(space + 1)..].Trim().Trim('"').Trim();
+
+            switch (sub)
+            {
                 case "fix":
-                    if (parts.Length >= 2)
-                    {
-                        _snapshots.Restore(parts[1]);
-                    }
+                {
+                    var key = rest.Length > 0 ? rest : FindCurrentSnapshot(announceFallback: true);
+                    if (key != null)
+                        _snapshots.Restore(key, Configuration.RedrawAfterFix);
                     else
-                    {
-                        var (fixGuid, fixName, fixHash, fixHashW) = _glamourer.GetCurrentDesignInfo();
-                        var fixKey = (fixGuid != Guid.Empty ? _snapshots.FindKeyByDesignGuid(fixGuid) : null)
-                                  ?? _snapshots.FindKeyByStateHash(fixHash, fixHashW);
-                        if (fixKey != null)
-                            _snapshots.Restore(fixKey);
-                        else if (!string.IsNullOrEmpty(fixHash))
-                            _chat.Print("[GlamLevels] No snapshot for the current design. Apply it first to auto-save priorities.");
-                        else
-                            _snapshots.Restore(SnapshotService.LatestKey);
-                    }
+                        _chat.Print("[GlamLevels] No snapshot for the current design. Apply it in Glamourer first to auto-save its priorities, or use /glamlevel fix <name>.");
                     break;
+                }
 
                 case "update":
-                    var (upGuid, upName, upHash, upHashW) = _glamourer.GetCurrentDesignInfo();
-                    if (string.IsNullOrEmpty(upHash))
+                {
+                    var key = rest.Length > 0 ? rest : FindCurrentSnapshot(announceFallback: true);
+                    if (key == null)
                     {
-                        _chat.Print("[GlamLevels] Cannot read current state. Apply a design first, then run /glamlevel update.");
+                        _chat.Print("[GlamLevels] No snapshot for the current design. Apply it in Glamourer first, or use /glamlevel update <name>.");
                         return;
                     }
-                    var (upCid, upCname) = _penumbra.GetPlayerCollectionInfo();
-                    _snapshots.Update(upGuid, upHash, upHashW, upCid, upCname);
+                    var (cid, cname) = _penumbra.GetPlayerCollectionInfo();
+                    _snapshots.UpdatePriorities(key, cid, cname);
                     break;
+                }
+
+                case "save":
+                {
+                    if (rest.Length == 0) { _chat.Print("[GlamLevels] Usage: /glamlevel save <name>"); return; }
+                    var (cid, cname) = _penumbra.GetPlayerCollectionInfo();
+                    _snapshots.Save(rest, cid, cname);
+                    break;
+                }
 
                 case "list":
+                {
                     var all = _snapshots.GetAll();
                     if (all.Count == 0) { _chat.Print("[GlamLevels] No snapshots saved."); return; }
                     _chat.Print("[GlamLevels] Saved snapshots:");
-                    foreach (var (n, s) in all)
+                    foreach (var (n, s) in all.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
                         _chat.Print($"  {n} — {s.Priorities.Count} mods [{s.Collection}]");
                     break;
+                }
 
                 case "delete":
-                    if (parts.Length < 2) { _chat.Print("[GlamLevels] Usage: /glamlevel delete <name>"); return; }
-                    if (_snapshots.Delete(parts[1]))
-                        _chat.Print($"[GlamLevels] Deleted snapshot \"{parts[1]}\".");
-                    else
-                        _chat.Print($"[GlamLevels] No snapshot named \"{parts[1]}\".");
+                    if (rest.Length == 0) { _chat.Print("[GlamLevels] Usage: /glamlevel delete <name>"); return; }
+                    _chat.Print(_snapshots.Delete(rest)
+                        ? $"[GlamLevels] Deleted snapshot \"{rest}\"."
+                        : $"[GlamLevels] No snapshot named \"{rest}\".");
                     break;
 
                 case "identify":
-                    var idName = AfterSubcommand(args, "identify");
-                    if (string.IsNullOrEmpty(idName)) { _chat.Print("[GlamLevels] Usage: /glamlevel identify <design name>"); return; }
-                    var (_, _, idHash, idHashW) = _glamourer.GetCurrentDesignInfo();
-                    if (string.IsNullOrEmpty(idHash)) { _chat.Print("[GlamLevels] Cannot read current state — is Glamourer available?"); return; }
-                    var idKey = _snapshots.FindKeyByStateHash(idHash, idHashW);
-                    if (idKey == null) { _chat.Print("[GlamLevels] No saved snapshot for the current design. Apply it first."); return; }
-                    // Resolve the Glamourer GUID for this design name so future applies can match by GUID
-                    var idAllDesigns = _glamourer.GetAllDesignNames();
-                    var idGuid = Guid.Empty;
-                    foreach (var (g, n) in idAllDesigns) if (n == idName) { idGuid = g; break; }
-                    if (_snapshots.Identify(idKey, idGuid, idName))
-                        _chat.Print($"[GlamLevels] Identified \"{idKey}\" → \"{idName}\"." + (idGuid != Guid.Empty ? " (GUID stored)" : ""));
-                    else
-                        _chat.Print($"[GlamLevels] A snapshot named \"{idName}\" already exists.");
+                {
+                    if (rest.Length == 0) { _chat.Print("[GlamLevels] Usage: /glamlevel identify <design name>"); return; }
+
+                    var designs = _glamourer.GetAllDesignNames();
+                    var design = designs.FirstOrDefault(d => string.Equals(d.Value, rest, StringComparison.OrdinalIgnoreCase));
+                    if (design.Key == Guid.Empty)
+                    {
+                        _chat.Print(designs.Count == 0
+                            ? "[GlamLevels] Cannot read Glamourer's designs — is Glamourer available?"
+                            : $"[GlamLevels] No Glamourer design named \"{rest}\".");
+                        return;
+                    }
+
+                    // The unidentified snapshot for what's applied now, or the one auto-saved last
+                    var state = _glamourer.GetPlayerState();
+                    var key = _snapshots.FindKeyByStateHash(GlamourerIpc.ComputeStateHash(state), unlinkedOnly: true);
+                    if (key == null && _snapshots.LastAppliedKey != null
+                     && _snapshots.GetAll().TryGetValue(_snapshots.LastAppliedKey, out var last) && string.IsNullOrEmpty(last.DesignGuid))
+                        key = _snapshots.LastAppliedKey;
+                    if (key == null)
+                    {
+                        _chat.Print("[GlamLevels] No unidentified snapshot for the current look. Apply the design first.");
+                        return;
+                    }
+
+                    var result = _snapshots.Identify(key, design.Key, design.Value, out var newKey);
+                    _chat.Print(result == IdentifyResult.Merged
+                        ? $"[GlamLevels] Linked \"{key}\" to the existing snapshot \"{newKey}\" (its saved priorities were kept)."
+                        : $"[GlamLevels] Identified \"{key}\" as \"{newKey}\".");
                     break;
+                }
 
                 case "rename":
+                {
                     // Expects: rename "old name" "new name" — quotes required when names contain spaces
-                    var renameParts = ParseQuotedPair(AfterSubcommand(args, "rename"));
-                    if (renameParts == null) { _chat.Print("[GlamLevels] Usage: /glamlevel rename \"<old name>\" \"<new name>\""); return; }
-                    if (_snapshots.Rename(renameParts.Value.Item1, renameParts.Value.Item2))
-                        _chat.Print($"[GlamLevels] Renamed \"{renameParts.Value.Item1}\" → \"{renameParts.Value.Item2}\".");
-                    else
-                        _chat.Print($"[GlamLevels] No snapshot named \"{renameParts.Value.Item1}\".");
+                    var names = ParseQuotedPair(space < 0 ? "" : args[(space + 1)..]);
+                    if (names == null) { _chat.Print("[GlamLevels] Usage: /glamlevel rename \"<old name>\" \"<new name>\""); return; }
+                    var (oldName, newName) = names.Value;
+                    switch (_snapshots.Rename(oldName, newName))
+                    {
+                        case RenameResult.Renamed:
+                            _chat.Print($"[GlamLevels] Renamed \"{oldName}\" → \"{newName}\".");
+                            break;
+                        case RenameResult.NameTaken:
+                            _chat.Print($"[GlamLevels] A snapshot named \"{newName}\" already exists.");
+                            break;
+                        default:
+                            _chat.Print($"[GlamLevels] No snapshot named \"{oldName}\".");
+                            break;
+                    }
                     break;
+                }
 
                 case "debug":
+                {
                     _glamourer.DebugMode = !_glamourer.DebugMode;
                     _chat.Print($"[GlamLevels] Debug mode {(_glamourer.DebugMode ? "ON" : "OFF")}");
                     _chat.Print($"  Glamourer: {_glamourer.IsAvailable()}, Penumbra: {_penumbra.IsAvailable()}");
-                    var (dbgGuid, dbgName, dbgHash, _) = _glamourer.GetCurrentDesignInfo();
-                    _chat.Print($"[GlamLevels]   Disk match: \"{dbgName ?? "none"}\" ({dbgGuid})");
-                    _chat.Print($"[GlamLevels]   State hash (no weapons): {dbgHash ?? "null"}");
-                    _glamourer.PrintMatchDiagnostics();
                     var (dbgCid, dbgCname) = _penumbra.GetPlayerCollectionInfo();
                     _chat.Print($"  Player collection: [{dbgCname}] ({dbgCid})");
+                    var state = _glamourer.GetPlayerState();
+                    var hash = GlamourerIpc.ComputeStateHash(state);
+                    _chat.Print($"  State hash: {hash ?? "null"}");
+                    var match = _glamourer.IdentifyDesign(state);
+                    _chat.Print($"  Design match: {(match.Guid != Guid.Empty ? $"\"{match.Name}\"" : match.IsAmbiguous ? $"ambiguous ({string.Join(", ", match.Candidates)})" : "none")}");
+                    var key = _snapshots.FindForDesign(match, hash);
+                    _chat.Print($"  Snapshot: {(key != null ? $"\"{key}\"" : "none")}  |  last applied: {(_snapshots.LastAppliedKey != null ? $"\"{_snapshots.LastAppliedKey}\"" : "none")}");
                     break;
-
-                case "hashcheck":
-                    _glamourer.PrintHashDetails(_snapshots.GetAll());
-                    break;
-
-                case "testdesign":
-                    _glamourer.PrintNewDesignComparison();
-                    break;
-
-                case "testolddesign":
-                    _glamourer.PrintOldestDesignComparison();
-                    break;
+                }
 
                 case "statedump":
                     var dumpPath = System.IO.Path.Combine(_pi.ConfigDirectory.FullName, "state_debug.json");
+                    _pi.ConfigDirectory.Create();
                     _glamourer.DumpState(dumpPath);
                     _chat.Print($"[GlamLevels] State written to: {dumpPath}");
                     break;
 
                 default:
-                    _chat.Print("[GlamLevels] Commands: fix [name] | update | identify <name> | list | rename \"<old>\" \"<new>\" | delete <name> | save <name> [collection]");
+                    _chat.Print("[GlamLevels] Commands: fix [name] | update [name] | identify <name> | list | rename \"<old>\" \"<new>\" | save <name> | delete <name>");
                     break;
             }
-        }
-
-        // Returns everything after the subcommand word, with optional surrounding quotes stripped.
-        private static string AfterSubcommand(string args, string sub)
-        {
-            var trimmed = args.Trim();
-            if (trimmed.Length <= sub.Length) return "";
-            return trimmed.Substring(sub.Length).Trim().Trim('"').Trim();
         }
 
         // Parses "\"old name\" \"new name\"" or "old new" into two tokens.

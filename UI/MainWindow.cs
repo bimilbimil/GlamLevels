@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
+using Dalamud.Plugin.Services;
 using GlamLevels.Core;
 using GlamLevels.Services;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
@@ -12,65 +14,55 @@ namespace GlamLevels.UI
 {
     public class MainWindow : Window
     {
+        private static readonly Vector4 OrphanColor = new(1f, 0.45f, 0.45f, 1f);
+        private static readonly Vector4 NoFingerprintColor = new(1f, 0.85f, 0.2f, 1f);
+
         private readonly Configuration _config;
         private readonly SnapshotService _snapshots;
         private readonly PenumbraIpc _penumbra;
         private readonly GlamourerIpc _glamourer;
+        private readonly IChatGui _chat;
 
-        // Cached design list: GUID → name, refreshed every 30 seconds
-        private Dictionary<Guid, string> _validDesigns = new();
-        private DateTimeOffset _validDesignsRefreshedAt = DateTimeOffset.MinValue;
+        // Cached Glamourer design list and plugin availability, refreshed every 30 seconds and on open
+        private Dictionary<Guid, string> _designs = new();
+        private DateTimeOffset _refreshedAt = DateTimeOffset.MinValue;
+        private bool _glamourerAvailable = true;
+        private bool _penumbraAvailable = true;
 
-        // Pending deferred operations (so we don't modify the collection mid-loop)
-        private (string OldName, Guid DesignGuid, string NewName)? _pendingIdentify;
-        private string _pendingResetFingerprint;
-        private bool _pendingResetAll;
-        private (string Name, bool IncludeWeapons)? _pendingWeaponToggle;
+        private string _filter = string.Empty;
+        private string _identifyFilter = string.Empty;
 
-        public MainWindow(Configuration config, SnapshotService snapshots, PenumbraIpc penumbra, GlamourerIpc glamourer)
+        // Deferred operations, so the snapshot collection isn't modified while iterating it
+        private Action _pending;
+
+        public MainWindow(Configuration config, SnapshotService snapshots, PenumbraIpc penumbra, GlamourerIpc glamourer, IChatGui chat)
             : base("Glam Levels")
         {
             _config = config;
             _snapshots = snapshots;
             _penumbra = penumbra;
             _glamourer = glamourer;
+            _chat = chat;
             SizeConstraints = new WindowSizeConstraints
             {
-                MinimumSize = new Vector2(560, 260),
-                MaximumSize = new Vector2(960, 600),
+                MinimumSize = new Vector2(520, 260),
+                MaximumSize = new Vector2(1200, 1000),
             };
         }
 
+        public override void OnOpen() => _refreshedAt = DateTimeOffset.MinValue;
+
         public override void Draw()
         {
-            if (ImGui.CollapsingHeader("How to use"))
-            {
-                ImGui.Spacing();
-                ImGui.TextUnformatted("1. Apply a Glamourer design for the first time.");
-                ImGui.TextUnformatted("   Glam Levels will automatically save its mod priorities.");
-                ImGui.Spacing();
-                ImGui.TextUnformatted("2. If priorities get messed up later, apply the design");
-                ImGui.TextUnformatted("   again then run:  /glamlevel fix");
-                ImGui.TextUnformatted("   Or click Fix next to the design below.");
-                ImGui.Spacing();
-                ImGui.TextUnformatted("3. After adjusting priorities intentionally, run:");
-                ImGui.TextUnformatted("   /glamlevel update  — or click Update below.");
-                ImGui.Spacing();
-                ImGui.TextUnformatted("Note: After fixing, use Redraw Self in Penumbra");
-                ImGui.TextUnformatted("or re-enter GPose to see the changes take effect.");
-                ImGui.Spacing();
-                ImGui.Separator();
-                ImGui.Spacing();
-            }
+            if (DateTimeOffset.UtcNow - _refreshedAt > TimeSpan.FromSeconds(30))
+                Refresh();
 
-            // Refresh the live Glamourer design list at most once every 30 seconds
-            if (DateTimeOffset.UtcNow - _validDesignsRefreshedAt > TimeSpan.FromSeconds(30))
-            {
-                var fetched = _glamourer.GetAllDesignNames();
-                if (fetched.Count > 0)
-                    _validDesigns = fetched;
-                _validDesignsRefreshedAt = DateTimeOffset.UtcNow;
-            }
+            DrawHelp();
+
+            if (!_glamourerAvailable)
+                ImGui.TextColored(OrphanColor, "Glamourer is not available — designs can't be detected.");
+            if (!_penumbraAvailable)
+                ImGui.TextColored(OrphanColor, "Penumbra is not available — priorities can't be saved or restored.");
 
             var all = _snapshots.GetAll();
             if (all.Count == 0)
@@ -78,162 +70,218 @@ namespace GlamLevels.UI
                 ImGui.Spacing();
                 ImGui.TextUnformatted("No designs saved yet.");
                 ImGui.TextUnformatted("Apply a Glamourer design to automatically save its priorities.");
+                DrawFooter(0);
                 return;
             }
 
+            ImGui.SetNextItemWidth(220 * ImGuiHelpers.GlobalScale);
+            ImGui.InputTextWithHint("##filter", "Filter designs...", ref _filter, 128);
+
             var ctrlShift = ImGui.GetIO().KeyCtrl && ImGui.GetIO().KeyShift;
+            var rows = all
+                .Where(kv => _filter.Length == 0 || kv.Key.Contains(_filter, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
-            string toDelete = null;
-            foreach (var (name, snapshot) in all)
+            if (ImGui.BeginTable("##snapshots", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingFixedFit))
             {
-                var captured = DateTimeOffset.FromUnixTimeSeconds(snapshot.CapturedAt).LocalDateTime;
+                ImGui.TableSetupColumn("Design", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Saved");
+                ImGui.TableSetupColumn("##actions");
+                ImGui.TableHeadersRow();
 
-                // Flag snapshots whose Glamourer design has been deleted
-                Guid snapGuid = Guid.Empty;
-                var hasGuid = !string.IsNullOrEmpty(snapshot.DesignGuid) && Guid.TryParse(snapshot.DesignGuid, out snapGuid);
-                var isOrphan = hasGuid && _validDesigns.Count > 0 && !_validDesigns.ContainsKey(snapGuid);
-                // Yellow when StateHash is absent — happens after a migration or weapon-mode change.
-                var needsFingerprint = string.IsNullOrEmpty(snapshot.StateHash);
-                var needsIdentify = !hasGuid;
+                foreach (var (name, snapshot) in rows)
+                {
+                    ImGui.PushID(name);
+                    ImGui.TableNextRow();
+                    DrawRow(name, snapshot, ctrlShift);
+                    ImGui.PopID();
+                }
 
-                if (isOrphan)
-                    ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1f, 0.45f, 0.45f, 1f));
-                else if (needsFingerprint)
-                    ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1f, 0.85f, 0.2f, 1f));
+                ImGui.EndTable();
+            }
+
+            _pending?.Invoke();
+            _pending = null;
+
+            DrawFooter(all.Count);
+        }
+
+        private void Refresh()
+        {
+            _glamourerAvailable = _glamourer.IsAvailable();
+            _penumbraAvailable = _penumbra.IsAvailable();
+            var fetched = _glamourer.GetAllDesignNames();
+            if (fetched.Count > 0 || !_glamourerAvailable)
+                _designs = fetched;
+            _refreshedAt = DateTimeOffset.UtcNow;
+        }
+
+        private static void DrawHelp()
+        {
+            if (!ImGui.CollapsingHeader("How to use")) return;
+
+            ImGui.Spacing();
+            ImGui.TextUnformatted("1. Apply a Glamourer design for the first time.");
+            ImGui.TextUnformatted("   Glam Levels automatically saves its mod priorities.");
+            ImGui.Spacing();
+            ImGui.TextUnformatted("2. If priorities get messed up later, apply the design");
+            ImGui.TextUnformatted("   again and run /glamlevel fix — or click Fix below.");
+            ImGui.Spacing();
+            ImGui.TextUnformatted("3. After adjusting priorities on purpose, run");
+            ImGui.TextUnformatted("   /glamlevel update — or click Update below.");
+            ImGui.Spacing();
+            ImGui.TextUnformatted("Fixing only changes enabled mods, and redraws your character");
+            ImGui.TextUnformatted("afterwards (see the option at the bottom).");
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+        }
+
+        private void DrawRow(string name, DesignSnapshot snapshot, bool ctrlShift)
+        {
+            var hasGuid = Guid.TryParse(snapshot.DesignGuid, out var designGuid);
+            // Only flag deleted designs when the design list was actually read
+            var isOrphan = hasGuid && _designs.Count > 0 && !_designs.ContainsKey(designGuid);
+            var noFingerprint = string.IsNullOrEmpty(snapshot.StateHash);
+
+            // Design name
+            ImGui.TableNextColumn();
+            if (isOrphan)
+                ImGui.TextColored(OrphanColor, name);
+            else if (noFingerprint)
+                ImGui.TextColored(NoFingerprintColor, name);
+            else
                 ImGui.TextUnformatted(name);
-                if (isOrphan || needsFingerprint)
-                    ImGui.PopStyleColor();
 
-                if (isOrphan && ImGui.IsItemHovered())
-                    ImGui.SetTooltip("This design no longer exists in Glamourer. Click X to remove it.");
-                if (needsFingerprint && ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Apply this design in Glamourer, then use Identify... to refresh its fingerprint.");
+            if (ImGui.IsItemHovered())
+            {
+                if (isOrphan)
+                    ImGui.SetTooltip("This design no longer exists in Glamourer. Hold Ctrl+Shift and click X to remove it.");
+                else if (noFingerprint)
+                    ImGui.SetTooltip(hasGuid
+                        ? "Fingerprint missing. It is filled in the next time you apply this design."
+                        : "Not linked to a design. Apply the design in Glamourer, then use Identify... to link it.");
+                else
+                    ImGui.SetTooltip($"{snapshot.Priorities.Count} mods with non-default priority  |  collection [{snapshot.Collection}]");
+            }
 
-                ImGui.SameLine(200);
-                ImGui.TextUnformatted(captured.ToString("MM/dd HH:mm"));
-                ImGui.SameLine(290);
-
-                if (ImGui.Button($"Fix##{name}"))
-                    _snapshots.Restore(name);
+            if (name == _snapshots.LastAppliedKey)
+            {
                 ImGui.SameLine();
+                ImGui.TextDisabled("(applied)");
+            }
 
-                if (ImGui.Button($"Update##{name}"))
+            // Capture time
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(DateTimeOffset.FromUnixTimeSeconds(snapshot.CapturedAt).LocalDateTime.ToString("MM/dd HH:mm"));
+
+            // Actions
+            ImGui.TableNextColumn();
+            if (ImGui.Button("Fix"))
+                _pending = () => _snapshots.Restore(name, _config.RedrawAfterFix);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Restore this design's saved priorities.");
+            ImGui.SameLine();
+
+            if (ImGui.Button("Update"))
+                _pending = () =>
                 {
-                    Guid collId = Guid.Empty;
-                    if (!string.IsNullOrEmpty(snapshot.CollectionGuid))
-                        Guid.TryParse(snapshot.CollectionGuid, out collId);
-                    if (collId == Guid.Empty)
-                        collId = _penumbra.ResolveCollectionGuid(snapshot.Collection);
+                    var (collectionId, collectionName) = _penumbra.GetPlayerCollectionInfo();
+                    _snapshots.UpdatePriorities(name, collectionId, collectionName);
+                };
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Replace this design's saved priorities with the current ones.");
+            ImGui.SameLine();
 
-                    var (curGuid, _, curHashNoW, curHashW) = _glamourer.GetCurrentDesignInfo();
-                    var curHash = snapshot.IncludeWeaponsInHash ? curHashW : curHashNoW;
-                    _snapshots.Save(name, collId, snapshot.Collection, curGuid, curHash, snapshot.IncludeWeaponsInHash);
-                }
+            if (!hasGuid && _designs.Count > 0)
+            {
+                DrawIdentifyCombo(name);
                 ImGui.SameLine();
+            }
 
-                if (needsIdentify && _validDesigns.Count > 0)
+            // Destructive actions are grayed out unless Ctrl+Shift is held
+            ImGui.BeginDisabled(!ctrlShift);
+            if (ImGui.Button("~"))
+                _pending = () => _snapshots.ClearFingerprint(name);
+            ImGui.EndDisabled();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(ctrlShift
+                    ? "Click to unlink this snapshot from its design and clear its fingerprint.\nApply the design again to re-link it."
+                    : "Hold Ctrl+Shift and click to unlink this snapshot from its design.");
+            ImGui.SameLine();
+
+            ImGui.BeginDisabled(!ctrlShift);
+            if (ImGui.Button("X"))
+                _pending = () => _snapshots.Delete(name);
+            ImGui.EndDisabled();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(ctrlShift ? "Click to delete this snapshot." : "Hold Ctrl+Shift and click to delete this snapshot.");
+        }
+
+        private void DrawIdentifyCombo(string name)
+        {
+            ImGui.SetNextItemWidth(140 * ImGuiHelpers.GlobalScale);
+            if (ImGui.BeginCombo("##identify", "Identify..."))
+            {
+                if (ImGui.IsWindowAppearing())
                 {
-                    ImGui.SetNextItemWidth(140);
-                    if (ImGui.BeginCombo($"##{name}_identify", "Identify..."))
-                    {
-                        foreach (var (dGuid, dName) in _validDesigns.OrderBy(kv => kv.Value, StringComparer.OrdinalIgnoreCase))
-                        {
-                            if (ImGui.Selectable(dName))
-                                _pendingIdentify = (name, dGuid, dName);
-                        }
-                        ImGui.EndCombo();
-                    }
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip("Pick the Glamourer design this snapshot belongs to.");
-                    ImGui.SameLine();
+                    _identifyFilter = string.Empty;
+                    Refresh();
+                    ImGui.SetKeyboardFocusHere();
                 }
+                ImGui.SetNextItemWidth(-1);
+                ImGui.InputTextWithHint("##identifyFilter", "Search...", ref _identifyFilter, 128);
 
-                // Per-row weapon toggle: checking/unchecking clears the hash so it recomputes on next apply
-                var includeW = snapshot.IncludeWeaponsInHash;
-                if (ImGui.Checkbox($"W##{name}", ref includeW))
-                    _pendingWeaponToggle = (name, includeW);
-                if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip(snapshot.IncludeWeaponsInHash
-                        ? "Weapons included in fingerprint.\nUncheck to exclude — apply the design again to recompute."
-                        : "Weapons excluded from fingerprint.\nCheck to include — apply the design again to recompute.");
-                ImGui.SameLine();
-
-                // Per-row reset: grayed out unless Ctrl+Shift held
-                ImGui.BeginDisabled(!ctrlShift);
-                if (ImGui.Button($"~##{name}"))
-                    _pendingResetFingerprint = name;
-                ImGui.EndDisabled();
-                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                    ImGui.SetTooltip(ctrlShift
-                        ? "Click to clear this design's fingerprint.\nApply it again then use Identify... to re-link it."
-                        : "Hold Ctrl+Shift + click to reset this design's fingerprint.");
-                ImGui.SameLine();
-
-                if (ImGui.Button($"X##{name}"))
-                    toDelete = name;
-            }
-
-            if (toDelete != null)
-                _snapshots.Delete(toDelete);
-
-            if (_pendingIdentify.HasValue)
-            {
-                _snapshots.Identify(_pendingIdentify.Value.OldName, _pendingIdentify.Value.DesignGuid, _pendingIdentify.Value.NewName);
-                _pendingIdentify = null;
-            }
-
-            if (_pendingResetFingerprint != null)
-            {
-                _snapshots.ClearFingerprint(_pendingResetFingerprint);
-                _pendingResetFingerprint = null;
-            }
-
-            if (_pendingResetAll)
-            {
-                _snapshots.ClearAllFingerprints();
-                _pendingResetAll = false;
-            }
-
-            if (_pendingWeaponToggle.HasValue)
-            {
-                var (toggleName, includeWeapons) = _pendingWeaponToggle.Value;
-                if (_config.Snapshots.TryGetValue(toggleName, out var toggleSnap))
+                foreach (var (designGuid, designName) in _designs
+                             .Where(d => _identifyFilter.Length == 0 || d.Value.Contains(_identifyFilter, StringComparison.OrdinalIgnoreCase))
+                             .OrderBy(d => d.Value, StringComparer.OrdinalIgnoreCase))
                 {
-                    toggleSnap.IncludeWeaponsInHash = includeWeapons;
-                    toggleSnap.StateHash = null; // must recompute with the new mode
-                    _config.Save();
+                    if (ImGui.Selectable($"{designName}##{designGuid}"))
+                        _pending = () => Identify(name, designGuid, designName);
                 }
-                _pendingWeaponToggle = null;
+                ImGui.EndCombo();
             }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Pick the Glamourer design this snapshot belongs to.");
+        }
 
+        private void Identify(string key, Guid designGuid, string designName)
+        {
+            if (_snapshots.Identify(key, designGuid, designName, out var newKey) == IdentifyResult.Merged)
+                _chat.Print($"[GlamLevels] Linked \"{key}\" to the existing snapshot \"{newKey}\" (its saved priorities were kept).");
+        }
+
+        private void DrawFooter(int snapshotCount)
+        {
             ImGui.Spacing();
             ImGui.Separator();
             ImGui.Spacing();
 
-            // Global reset — grayed out unless Ctrl+Shift held
-            ImGui.BeginDisabled(!ctrlShift);
-            if (ImGui.Button("Reset All Fingerprints##all"))
-                _pendingResetAll = true;
-            ImGui.EndDisabled();
-            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip(ctrlShift
-                    ? $"Click to clear fingerprints for all {all.Count} designs.\nEach design will turn yellow and need to be re-applied and re-identified."
-                    : "Hold Ctrl+Shift + click to reset all design fingerprints at once.");
-
-            ImGui.SameLine();
-            ImGui.Spacing();
-            ImGui.SameLine();
-
-            var ignoreWeapons = _config.IgnoreWeaponSlotsInHash;
-            if (ImGui.Checkbox("Ignore weapons in fingerprint (default for new designs)##weaponhash", ref ignoreWeapons))
+            var redraw = _config.RedrawAfterFix;
+            if (ImGui.Checkbox("Redraw character after Fix", ref redraw))
             {
-                _config.IgnoreWeaponSlotsInHash = ignoreWeapons;
+                _config.RedrawAfterFix = redraw;
                 _config.Save();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Default weapon mode for newly saved designs.\nUse the W checkbox per design to override individually.");
-        }
+                ImGui.SetTooltip("Redraw your character through Penumbra after restoring priorities,\nso the changes show without using Redraw Self.");
 
-        public void Dispose() { }
+            if (snapshotCount == 0) return;
+
+            ImGui.SameLine();
+            ImGui.Dummy(new Vector2(12 * ImGuiHelpers.GlobalScale, 0));
+            ImGui.SameLine();
+
+            var ctrlShift = ImGui.GetIO().KeyCtrl && ImGui.GetIO().KeyShift;
+            ImGui.BeginDisabled(!ctrlShift);
+            if (ImGui.Button("Reset All Fingerprints"))
+                _snapshots.ClearAllFingerprints();
+            ImGui.EndDisabled();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(ctrlShift
+                    ? $"Click to unlink all {snapshotCount} snapshots from their designs.\nEach one is re-linked the next time its design is applied."
+                    : "Hold Ctrl+Shift and click to unlink every snapshot from its design.");
+        }
     }
 }

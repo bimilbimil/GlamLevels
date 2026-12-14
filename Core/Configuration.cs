@@ -17,11 +17,12 @@ namespace GlamLevels.Core
     {
         public string Collection { get; set; } = "Default";
         public string CollectionGuid { get; set; } = null;
+        // Glamourer design this snapshot belongs to — the primary way snapshots are matched
         public string DesignGuid { get; set; } = null;
-        // MD5 hash of equipment ItemIds at save time — used for identification when disk matching fails
+        // MD5 of the player's equipment ItemIds (weapons excluded) at the last apply.
+        // Fallback identification for when the applied design can't be determined uniquely.
         public string StateHash { get; set; } = null;
-        // Whether MainHand/OffHand were included when StateHash was computed.
-        // Defaults to false (weapons excluded) — only set to true for designs where the weapon matters.
+        // Legacy (config version < 5): whether weapons were included in StateHash. Always false now.
         public bool IncludeWeaponsInHash { get; set; } = false;
         // Non-zero priority mods only — all others were 0 at save time
         public List<ModPriorityEntry> Priorities { get; set; } = new();
@@ -34,12 +35,10 @@ namespace GlamLevels.Core
     [Serializable]
     public class Configuration : IPluginConfiguration
     {
-        public int Version { get; set; } = 4;
+        public int Version { get; set; } = 5;
 
-        // When true, MainHand and OffHand slots are excluded from the equipment hash.
-        // Most designs don't set weapon slots, so including them causes hash drift when
-        // the player switches jobs between sessions.
-        public bool IgnoreWeaponSlotsInHash { get; set; } = true;
+        // Redraw the player through Penumbra after a fix so the restored priorities show immediately
+        public bool RedrawAfterFix { get; set; } = true;
 
         // Global append-only list of mod directories. Snapshots reference mods by index.
         // Never reorder or remove entries — indices must stay stable.
@@ -79,10 +78,24 @@ namespace GlamLevels.Core
             {
                 // StateHash previously included MainHand/OffHand slots, which change when the
                 // player switches jobs. Clear all hashes so they get recomputed without weapon
-                // slots on next apply (IgnoreWeaponSlotsInHash now defaults to true).
+                // slots on next apply.
                 foreach (var snap in Snapshots.Values)
                     snap.StateHash = null;
                 Version = 4;
+            }
+
+            if (Version < 5)
+            {
+                // The per-design weapon fingerprint option is gone: weapons are never part of the
+                // hash now. Hashes computed with weapons can't match anymore, so clear them — they
+                // are refilled on the next apply of a design linked by GUID.
+                foreach (var snap in Snapshots.Values)
+                {
+                    if (!snap.IncludeWeaponsInHash) continue;
+                    snap.IncludeWeaponsInHash = false;
+                    snap.StateHash = null;
+                }
+                Version = 5;
             }
 
             _modLookup = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);

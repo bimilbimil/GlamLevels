@@ -5,7 +5,7 @@
     "Punchline": "Save and restore Penumbra priorities per Glamourer design.",
     "Description": "Snapshots your Penumbra mod priorities when a Glamourer design is applied, letting you restore them instantly when priorities drift.",
     "InternalName": "GlamLevels",
-    "AssemblyVersion": "1.0.0.24",
+    "AssemblyVersion": "1.1.0.0",
     "RepoUrl": "https://github.com/bimilbimil/GlamLevels",
     "IconUrl": "https://raw.githubusercontent.com/bimilbimil/GlamLevels/main/glamlevels.png",
     "ApplicableVersion": "any",
@@ -13,20 +13,21 @@
     "IsHide": false,
     "IsTestingExclusive": false,
     "DownloadCount": 0,
-    "LastUpdate": 1783086849,
+    "LastUpdate": 1797208113,
     "LoadPriority": 0,
     "LoadRequiredState": 0,
     "LoadSync": false,
     "CanUnloadAsync": false,
-    "DownloadLinkInstall": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0/GlamLevels.zip",
-    "DownloadLinkUpdate": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0/GlamLevels.zip",
-    "DownloadLinkTesting": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.0.0/GlamLevels.zip",
+    "DownloadLinkInstall": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.1.0/GlamLevels.zip",
+    "DownloadLinkUpdate": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.1.0/GlamLevels.zip",
+    "DownloadLinkTesting": "https://github.com/bimilbimil/GlamLevels/releases/download/v1.1.0/GlamLevels.zip",
     "Tags": [
       "glamourer",
       "penumbra",
       "mods",
       "priority",
       "glamour"
-    ]
+    ],
+    "Changelog": "1.1.0: Designs are now recognised reliably, including older and migrated ones (weapons no longer break matching). Only designs applied to your own character are tracked, so sync plugins and GPose tools no longer create stray snapshots. Fix only changes enabled mods that actually drifted, reads all priorities in one call, skips deleted mods, and redraws your character afterwards. Identifying a duplicate snapshot now merges it into the existing one instead of overwriting its priorities. New table UI with filter; names with spaces work in commands; per-design weapon option removed."
   }
 ]
